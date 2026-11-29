@@ -2,8 +2,8 @@
 
 ## Suggested order for the next releases
 One feature per release (own branch, version bump, README update, PR into `main`):
-1. Fetch less (below): `forecast_hours` and skip the fetch while fresh are done (0.12).
-   Still open: faster WiFi connect, clock (the moon needs it).
+1. Fetch less (below): `forecast_hours` and skip the fetch while fresh are done (0.12),
+   faster WiFi connect (0.13). Still open: clock (the moon needs it).
 2. Day length change on view 3.
 3. Sky view, moon part.
 4. Sky view, cloud tonight + UV.
@@ -26,10 +26,10 @@ What is wasted today:
 
 - [x] **Ask only for the hours shown:** `&forecast_hours=12` instead of 3 days of hourly data.
       The reply starts at the current hour, so `fetchWeather()` reads index 0..11 (done in 0.12).
-- [ ] **Faster WiFi connect:** after a good connect, keep the channel and BSSID in RTC memory
+- [x] **Faster WiFi connect:** after a good connect, keep the channel and BSSID in RTC memory
       and pass them to `WiFi.begin(ssid, pass, channel, bssid)` next time. If that fails,
-      connect the normal way. Connecting drops from ~1-3 s to well under 1 s.
-      Optional: static IP (skips DHCP), as a portal setting.
+      connect the normal way (done in 0.13, on/off with `WIFI_FAST_CONNECT`).
+- [ ] Optional: static IP (skips DHCP), as a portal setting.
 - [ ] **Clock:** after a good fetch, set the ESP32 clock from `current.time` and
       `utc_offset_seconds` (`settimeofday`). It keeps counting in deep sleep (drifts a little,
       fine for this). Also needed by the 3-minute rule (push button) and the moon.

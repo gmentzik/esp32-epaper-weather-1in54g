@@ -1,5 +1,5 @@
 // Weather on a 1.54" 4-color e-Paper (G) with ESP32
-// Version 0.12 (see "Version history" in README.md)
+// Version 0.13 (see "Version history" in README.md)
 //
 // Wakes up, connects to WiFi, fetches current weather from Open-Meteo
 // (no API key needed), redraws the screen, puts the panel to sleep, then
@@ -103,6 +103,17 @@ const uint8_t MAX_FAIL_COUNT = 15;
 // Set to 0 to fetch on every wake. Power-up / reset always fetches.
 const uint32_t MIN_FETCH_INTERVAL_MINUTES = 14;
 
+// Fast WiFi connect: true = on, false = always the normal connect (as before 0.13).
+// On: after a good connect the router's channel and BSSID (its MAC address) are kept in
+// RTC memory, so the next wake joins it directly instead of scanning all channels first.
+// That usually takes well under 1 s instead of 1-3 s. If the router changed channel or
+// was replaced, the fast try gives up after WIFI_FAST_CONNECT_MS and a normal connect
+// (with scan) follows. Turn it off if your network has several access points with the
+// same name and the station should always pick the strongest one.
+const bool WIFI_FAST_CONNECT = true;
+const uint32_t WIFI_FAST_CONNECT_MS = 5000;   // fast try time limit (milliseconds)
+const uint32_t WIFI_CONNECT_MS = 20000;       // normal connect limit; after this the wake counts as failed
+
 // WiFi setup portal: open this long after power-up / reset, never after deep sleep
 // (timer or button wake).
 const uint32_t SETUP_PORTAL_SECONDS = 120;
@@ -161,6 +172,9 @@ RTC_DATA_ATTR static bool haveLast = false;
 // System time of the last good fetch. time() keeps counting through deep sleep even
 // though the clock is never set, so "now - lastFetchTime" is the real age of lastW.
 RTC_DATA_ATTR static time_t lastFetchTime = 0;
+// Router of the last good WiFi connect, for the fast connect. wifiChannel 0 = not known.
+RTC_DATA_ATTR static uint8_t wifiChannel = 0;
+RTC_DATA_ATTR static uint8_t wifiBssid[6];
 RTC_DATA_ATTR static bool errShown = false;
 RTC_DATA_ATTR static uint8_t failCount = 0;   // failed fetches in a row, 0..MAX_FAIL_COUNT
 // Indoor values as currently drawn on the panel (rounded, like on screen).
@@ -835,18 +849,59 @@ static void goToSleep(uint32_t seconds) {
   esp_deep_sleep_start();
 }
 
+// Waits until WiFi is connected (with an IP address) or timeoutMs has passed.
+// Polls every 100 ms, so a fast connect is noticed quickly. True = connected.
+static bool waitForWifi(uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(100);
+  return WiFi.status() == WL_CONNECTED;
+}
+
+// Joins the WiFi network. Tries the fast way first (known channel + BSSID, no scan),
+// then the normal way. On success remembers the router for the next wake.
+static bool connectWifi(const String &ssid, const String &pass) {
+  WiFi.mode(WIFI_STA);
+  bool connected = false;
+
+  // Fast connect, only if it is turned on and a previous wake saved the router.
+  // Off: this block is skipped and the normal connect below runs, as before 0.13.
+  if (WIFI_FAST_CONNECT && wifiChannel != 0) {
+    LOG("Connecting to WiFi '%s' (fast, channel %u)...\n", ssid.c_str(), (unsigned)wifiChannel);
+    WiFi.begin(ssid.c_str(), pass.c_str(), wifiChannel, wifiBssid);
+    connected = waitForWifi(WIFI_FAST_CONNECT_MS);
+    if (!connected) {
+      // Router moved to another channel or was replaced: stop this try, scan normally.
+      LOG("Fast connect failed, trying a normal connect\n");
+      WiFi.disconnect();
+    }
+  }
+
+  // Normal connect: the ESP32 scans for the network first.
+  if (!connected) {
+    LOG("Connecting to WiFi '%s'...\n", ssid.c_str());
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    connected = waitForWifi(WIFI_CONNECT_MS);
+  }
+
+  // Remember the router for next time, or forget it so the next wake scans again.
+  const uint8_t *bssid = WiFi.BSSID();
+  if (connected && bssid != nullptr) {
+    wifiChannel = WiFi.channel();
+    memcpy(wifiBssid, bssid, sizeof(wifiBssid));
+  } else {
+    wifiChannel = 0;
+  }
+  return connected;
+}
+
 // Step 1 of a normal wake: WiFi on, one Open-Meteo request, WiFi off. True = w is filled.
 static bool connectAndFetch(Weather &w) {
   bool ok = false;
   String ssid, pass;
   getWifiCredentials(ssid, pass);   // saved by the setup portal, or secrets.h
-  LOG("Connecting to WiFi '%s'...\n", ssid.c_str());
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), pass.c_str());
   uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(250);
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (connectWifi(ssid, pass)) {
     LOG("WiFi connected in %u ms, IP %s, RSSI %d dBm\n",
         (unsigned)(millis() - t0), WiFi.localIP().toString().c_str(), WiFi.RSSI());
     ok = fetchWeather(w, cfg.lat, cfg.lon);
@@ -903,6 +958,8 @@ void setup() {
       LOG("DEV_Module_Init failed, portal runs without setup screen\n");
       DEV_Module_Exit();
     }
+    // The portal may switch to another network, so the saved router is no longer valid.
+    wifiChannel = 0;
     bool saved = runWifiSetupPortal(SETUP_PORTAL_SECONDS);
     LOG(saved ? "New settings saved\n" : "Setup portal closed, keeping current settings\n");
   }

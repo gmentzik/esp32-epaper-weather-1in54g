@@ -9,7 +9,7 @@ Other useful source was: https://esp32io.com/tutorials/
 Screen design, code architecture and features is mainly decided by human (me).
 Claude code is used as coding assistant.
 
-Current version: **0.12** (see [Version history](#version-history)).
+Current version: **0.13** (see [Version history](#version-history)).
 
 ## What it shows
 
@@ -125,6 +125,10 @@ The ESP32 wakes when the refresh period is over, or right away when the
 1. Reads the indoor sensors (DHT22, BMP280).
 2. Connects to WiFi and fetches current weather from [Open-Meteo](https://open-meteo.com/) (no API key needed).
    The request asks only for the 12 hours the graph shows, which keeps the reply small.
+   After the first good connect it remembers the router (channel and BSSID) and rejoins it
+   directly on later wakes, without scanning, which takes well under 1 s. If that fails
+   (the router changed channel or was replaced) it connects the normal way.
+   `WIFI_FAST_CONNECT = false` in the `.ino` turns this off.
 3. Redraws the display, puts the panel to sleep, then deep-sleeps until the next update.
 
 **Fresh data is reused:** Open-Meteo's current values only change every 15 minutes. If the
@@ -471,6 +475,12 @@ smaller screen still needs layout changes. Also regenerate `bottom_image.cpp`, a
 the panel's raw colour codes.
 
 ## Version history
+
+### 0.13
+- Faster WiFi connect: the router's channel and BSSID are kept in RTC memory after a good
+  connect, so later wakes join it directly instead of scanning all channels (usually well
+  under 1 s instead of 1-3 s). If the fast try fails within 5 s, a normal connect follows.
+  On/off with `WIFI_FAST_CONNECT` in the `.ino`.
 
 ### 0.12
 - Fetch less: the request asks only for the 12 hours the graph shows (`forecast_hours=12`)
