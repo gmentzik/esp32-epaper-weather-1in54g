@@ -1,10 +1,11 @@
 // Weather on a 1.54" 4-color e-Paper (G) with ESP32
-// Version 0.11 (see "Version history" in README.md)
+// Version 0.12 (see "Version history" in README.md)
 //
 // Wakes up, connects to WiFi, fetches current weather from Open-Meteo
 // (no API key needed), redraws the screen, puts the panel to sleep, then
 // deep-sleeps the ESP32 until the next refresh. A press of the push button
-// during deep sleep does the same right away.
+// during deep sleep does the same right away. A wake within MIN_FETCH_INTERVAL_MINUTES
+// of the last fetch redraws without going online.
 // The bottom half of the screen changes on every refresh between views:
 // a 3-day forecast, a 12-hour temperature/humidity graph, height / pressure / sunrise-sunset
 // and an optional picture (see "bottom area").
@@ -89,6 +90,19 @@ const uint32_t RETRY_MINUTES = 1;    // used when WiFi/fetch fails
 // up to this many times, so a long outage doesn't drain the battery with retries.
 const uint8_t MAX_FAIL_COUNT = 15;
 
+// Shortest time between two Open-Meteo fetches (minutes). Screen refreshes can still
+// come sooner (button, or a refresh period under this); they then reuse the last data.
+// What happens: on a button or timer wake less than MIN_FETCH_INTERVAL_MINUTES after the last
+// good fetch, WiFi stays off. The screen is redrawn from the saved weather (lastW) with
+// fresh indoor readings and the next bottom view. The "Updated" time stays the time of
+// that fetch.
+// Why: Open-Meteo's "current" values only change every 15 min, so fetching sooner
+// (e.g. a button press right after a refresh) costs WiFi time and battery for the same data.
+// Why 14 and not 15: the ESP32's sleep timer drifts a little, so a normal 15-min timer
+// wake could look like 14:59 and wrongly skip its fetch.
+// Set to 0 to fetch on every wake. Power-up / reset always fetches.
+const uint32_t MIN_FETCH_INTERVAL_MINUTES = 14;
+
 // WiFi setup portal: open this long after power-up / reset, never after deep sleep
 // (timer or button wake).
 const uint32_t SETUP_PORTAL_SECONDS = 120;
@@ -144,6 +158,9 @@ enum BottomView { VIEW_FORECAST, VIEW_HOURLY, VIEW_LOCATION, VIEW_IMAGE };
 // Kept in RTC memory so they survive deep sleep.
 RTC_DATA_ATTR static Weather lastW;
 RTC_DATA_ATTR static bool haveLast = false;
+// System time of the last good fetch. time() keeps counting through deep sleep even
+// though the clock is never set, so "now - lastFetchTime" is the real age of lastW.
+RTC_DATA_ATTR static time_t lastFetchTime = 0;
 RTC_DATA_ATTR static bool errShown = false;
 RTC_DATA_ATTR static uint8_t failCount = 0;   // failed fetches in a row, 0..MAX_FAIL_COUNT
 // Indoor values as currently drawn on the panel (rounded, like on screen).
@@ -225,7 +242,8 @@ static bool fetchWeather(Weather &w, float lat, float lon) {
   client.setInsecure();  // skips certificate check; fine for public weather data
 
   // "daily" with forecast_days=3 gives today (index 0) and the next 2 days, as shown in the bottom area.
-  // "hourly" starts at 00:00 today (local time), so the current hour is also its index.
+  // "hourly" with forecast_hours starts at the current hour (local time), so index 0 is now.
+  // Asking only for the HOURS_SHOWN hours we draw keeps the reply small (was 72 rows).
   char url[480];
   snprintf(url, sizeof(url),
            "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
@@ -234,8 +252,8 @@ static bool fetchWeather(Weather &w, float lat, float lon) {
            "&hourly=temperature_2m,relative_humidity_2m"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,"
            "wind_speed_10m_max,sunrise,sunset"
-           "&forecast_days=3&timezone=auto",
-           lat, lon);
+           "&forecast_days=3&forecast_hours=%d&timezone=auto",
+           lat, lon, HOURS_SHOWN);
 
   HTTPClient http;
   if (!http.begin(client, url)) {
@@ -250,6 +268,7 @@ static bool fetchWeather(Weather &w, float lat, float lon) {
   }
   String payload = http.getString();
   http.end();
+  LOG("Reply %u bytes\n", (unsigned)payload.length());
 
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload);
@@ -326,22 +345,25 @@ static bool fetchWeather(Weather &w, float lat, float lon) {
     strcpy(w.sunset, "--:--");
   }
 
-  // Hourly graph: HOURS_SHOWN points from the current hour. Missing data only hides the graph.
+  // Hourly graph: the reply holds HOURS_SHOWN points from the current hour.
+  // Missing or unexpected data only hides the graph.
   w.haveHours = false;
   JsonObject hourly = doc["hourly"];
   int hour = strlen(ts) >= 16 ? atoi(ts + 11) : -1;   // "2026-10-07T21:45" -> 21
   if (!hourly.isNull() && hour >= 0 && hour <= 23 &&
-      hourly["temperature_2m"].size() >= (size_t)(hour + HOURS_SHOWN) &&
-      hourly["relative_humidity_2m"].size() >= (size_t)(hour + HOURS_SHOWN)) {
-    // Make sure index "hour" really is this hour, e.g. "2026-10-07T21:00" vs "2026-10-07T21:45".
-    const char *t0 = hourly["time"][hour] | "";
+      hourly["temperature_2m"].size() >= (size_t)HOURS_SHOWN &&
+      hourly["relative_humidity_2m"].size() >= (size_t)HOURS_SHOWN) {
+    // Row 0 should be this hour: "2026-10-07T21:00" vs current "2026-10-07T21:45".
+    const char *t0 = hourly["time"][0] | "";
     if (strncmp(t0, ts, 13) == 0) {
       w.haveHours = true;
       w.hour0 = hour;
       for (int i = 0; i < HOURS_SHOWN; i++) {
-        w.htemp[i] = (int8_t)lroundf(hourly["temperature_2m"][hour + i] | 0.0f);
-        w.hhum[i] = hourly["relative_humidity_2m"][hour + i] | 0;
+        w.htemp[i] = (int8_t)lroundf(hourly["temperature_2m"][i] | 0.0f);
+        w.hhum[i] = hourly["relative_humidity_2m"][i] | 0;
       }
+    } else {
+      LOG("Hourly data does not start at the current hour (%s)\n", t0);
     }
   }
   return true;
@@ -813,6 +835,46 @@ static void goToSleep(uint32_t seconds) {
   esp_deep_sleep_start();
 }
 
+// Step 1 of a normal wake: WiFi on, one Open-Meteo request, WiFi off. True = w is filled.
+static bool connectAndFetch(Weather &w) {
+  bool ok = false;
+  String ssid, pass;
+  getWifiCredentials(ssid, pass);   // saved by the setup portal, or secrets.h
+  LOG("Connecting to WiFi '%s'...\n", ssid.c_str());
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(250);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    LOG("WiFi connected in %u ms, IP %s, RSSI %d dBm\n",
+        (unsigned)(millis() - t0), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    ok = fetchWeather(w, cfg.lat, cfg.lon);
+    LOG("Fetch %s\n", ok ? "OK" : "FAILED");
+    if (ok) {
+      LOG("Weather: %.1f C (feels %.1f), hum %d%%, wind %.0f km/h (Bft %d), code %d (%s), %s %s\n",
+          w.temp, w.feels, w.hum, w.wind, beaufort(w.wind), w.code, wmoText(w.code), w.ddmm, w.hhmm);
+      LOG("Sea-level pressure %.1f hPa, map height %.0f m, sunrise %s, sunset %s\n",
+          w.pressureMsl, w.elevation, w.sunrise, w.sunset);
+      if (!w.haveDays) LOG("No forecast in the reply\n");
+      for (int i = 0; i < 3 && w.haveDays; i++) {
+        LOG("Day %d: %s code %d, %.0f/%.0f C, rain %d%%, wind %d Bft\n", i + 1, DAY_NAMES[w.days[i].wday % 7],
+            w.days[i].code, w.days[i].tmax, w.days[i].tmin, w.days[i].rain,
+            w.days[i].windBft == BFT_NONE ? -1 : w.days[i].windBft);   // -1 = missing
+      }
+      if (!w.haveHours) LOG("No hourly data in the reply\n");
+      for (int i = 0; i < HOURS_SHOWN && w.haveHours; i++) {
+        LOG("Hour %02d: %d C, %u%%\n", (w.hour0 + i) % 24, w.htemp[i], (unsigned)w.hhum[i]);
+      }
+    }
+  } else {
+    LOG("WiFi failed after %u ms (status %d)\n", (unsigned)(millis() - t0), (int)WiFi.status());
+  }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  return ok;
+}
+
 void setup() {
 #if DEBUG_LOG
   Serial.begin(115200);
@@ -860,43 +922,24 @@ void setup() {
   if (pressOk) LOG("Pressure: %.1f hPa (station)\n", loc.pressure);
   else         LOG("Pressure sensor not found or read failed\n");
 
-  // 1. WiFi + fetch
-  Weather w;
-  bool ok = false;
-  String ssid, pass;
-  getWifiCredentials(ssid, pass);   // saved by the setup portal, or secrets.h
-  LOG("Connecting to WiFi '%s'...\n", ssid.c_str());
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(250);
+  // 1. Weather: reuse the last fetch if it is still fresh, otherwise go online.
+  // Only after a deep-sleep wake: a power-up has no saved weather (and the portal may
+  // have changed the location).
+  bool sleepWake = (cause == ESP_SLEEP_WAKEUP_TIMER || buttonWake);
+  time_t age = time(nullptr) - lastFetchTime;   // seconds since the last good fetch
+  bool fresh = sleepWake && haveLast && age < (time_t)MIN_FETCH_INTERVAL_MINUTES * 60;
 
-  if (WiFi.status() == WL_CONNECTED) {
-    LOG("WiFi connected in %u ms, IP %s, RSSI %d dBm\n",
-        (unsigned)(millis() - t0), WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    ok = fetchWeather(w, cfg.lat, cfg.lon);
-    LOG("Fetch %s\n", ok ? "OK" : "FAILED");
-    if (ok) {
-      LOG("Weather: %.1f C (feels %.1f), hum %d%%, wind %.0f km/h (Bft %d), code %d (%s), %s %s\n",
-          w.temp, w.feels, w.hum, w.wind, beaufort(w.wind), w.code, wmoText(w.code), w.ddmm, w.hhmm);
-      LOG("Sea-level pressure %.1f hPa, map height %.0f m, sunrise %s, sunset %s\n",
-          w.pressureMsl, w.elevation, w.sunrise, w.sunset);
-      if (!w.haveDays) LOG("No forecast in the reply\n");
-      for (int i = 0; i < 3 && w.haveDays; i++) {
-        LOG("Day %d: %s code %d, %.0f/%.0f C, rain %d%%, wind %d Bft\n", i + 1, DAY_NAMES[w.days[i].wday % 7],
-            w.days[i].code, w.days[i].tmax, w.days[i].tmin, w.days[i].rain,
-            w.days[i].windBft == BFT_NONE ? -1 : w.days[i].windBft);   // -1 = missing
-      }
-      if (!w.haveHours) LOG("No hourly data in the reply\n");
-      for (int i = 0; i < HOURS_SHOWN && w.haveHours; i++) {
-        LOG("Hour %02d: %d C, %u%%\n", (w.hour0 + i) % 24, w.htemp[i], (unsigned)w.hhum[i]);
-      }
-    }
+  Weather w;
+  bool ok;
+  if (fresh) {
+    // Same data Open-Meteo would send now: no WiFi, just redraw it.
+    LOG("Last fetch %ld s ago (< %u min): skipping WiFi\n", (long)age, (unsigned)MIN_FETCH_INTERVAL_MINUTES);
+    w = lastW;
+    ok = true;
   } else {
-    LOG("WiFi failed after %u ms (status %d)\n", (unsigned)(millis() - t0), (int)WiFi.status());
+    ok = connectAndFetch(w);
+    if (ok) lastFetchTime = time(nullptr);   // start of the "fresh" window
   }
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
 
   // Count failures in a row; a good fetch starts the count again.
   if (ok) failCount = 0;

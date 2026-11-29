@@ -2,8 +2,8 @@
 
 ## Suggested order for the next releases
 One feature per release (own branch, version bump, README update, PR into `main`):
-1. Fetch less (below): `forecast_hours`, faster WiFi connect, clock, skip the fetch while fresh.
-   It saves battery right away and adds the clock the moon needs.
+1. Fetch less (below): `forecast_hours` and skip the fetch while fresh are done (0.12).
+   Still open: faster WiFi connect, clock (the moon needs it).
 2. Day length change on view 3.
 3. Sky view, moon part.
 4. Sky view, cloud tonight + UV.
@@ -24,9 +24,8 @@ What is wasted today:
 - A button press right after a refresh fetches again, though Open-Meteo's `current` values
   only change every 15 min.
 
-- [ ] **Ask only for the hours shown:** `&forecast_hours=12` instead of 3 days of hourly data.
-      The reply then starts at the current hour, so the index check in `fetchWeather()` gets
-      simpler. Cuts ~2 KB of download and parsing. Check the reply in a browser first.
+- [x] **Ask only for the hours shown:** `&forecast_hours=12` instead of 3 days of hourly data.
+      The reply starts at the current hour, so `fetchWeather()` reads index 0..11 (done in 0.12).
 - [ ] **Faster WiFi connect:** after a good connect, keep the channel and BSSID in RTC memory
       and pass them to `WiFi.begin(ssid, pass, channel, bssid)` next time. If that fails,
       connect the normal way. Connecting drops from ~1-3 s to well under 1 s.
@@ -34,9 +33,10 @@ What is wasted today:
 - [ ] **Clock:** after a good fetch, set the ESP32 clock from `current.time` and
       `utc_offset_seconds` (`settimeofday`). It keeps counting in deep sleep (drifts a little,
       fine for this). Also needed by the 3-minute rule (push button) and the moon.
-- [ ] **Skip the fetch while the data is fresh:** keep the time of the last good fetch in RTC.
-      If a wake comes less than 15 min after it (button press, or refresh period < 15 min),
-      don't start WiFi. Redraw from `lastW` with fresh indoor values and the next bottom view.
+- [x] **Skip the fetch while the data is fresh:** `lastFetchTime` in RTC. A wake less than
+      `MIN_FETCH_INTERVAL_MINUTES` (14) after it doesn't start WiFi and redraws from `lastW` with fresh
+      indoor values and the next bottom view (done in 0.12). It uses `time()`, which counts
+      through deep sleep without the clock being set.
 - [ ] **Slow data less often:** request `&daily=` only when the date changed or the last
       daily data is over ~3 h old; keep the last values in `lastW` in between. Small saving,
       do it last or skip it.
