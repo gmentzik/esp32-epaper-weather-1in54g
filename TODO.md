@@ -2,8 +2,8 @@
 
 ## Suggested order for the next releases
 One feature per release (own branch, version bump, README update, PR into `main`):
-1. Fetch less (below): `forecast_hours`, faster WiFi connect, clock, skip the fetch while fresh.
-   It saves battery right away and adds the clock the moon needs.
+1. Fetch less (below): `forecast_hours` and skip the fetch while fresh are done (0.12),
+   faster WiFi connect (0.13). Next: clock from NTP once a day (0.14), which the moon needs.
 2. Day length change on view 3.
 3. Sky view, moon part.
 4. Sky view, cloud tonight + UV.
@@ -24,19 +24,47 @@ What is wasted today:
 - A button press right after a refresh fetches again, though Open-Meteo's `current` values
   only change every 15 min.
 
-- [ ] **Ask only for the hours shown:** `&forecast_hours=12` instead of 3 days of hourly data.
-      The reply then starts at the current hour, so the index check in `fetchWeather()` gets
-      simpler. Cuts ~2 KB of download and parsing. Check the reply in a browser first.
-- [ ] **Faster WiFi connect:** after a good connect, keep the channel and BSSID in RTC memory
+- [x] **Ask only for the hours shown:** `&forecast_hours=12` instead of 3 days of hourly data.
+      The reply starts at the current hour, so `fetchWeather()` reads index 0..11 (done in 0.12).
+- [x] **Faster WiFi connect:** after a good connect, keep the channel and BSSID in RTC memory
       and pass them to `WiFi.begin(ssid, pass, channel, bssid)` next time. If that fails,
-      connect the normal way. Connecting drops from ~1-3 s to well under 1 s.
-      Optional: static IP (skips DHCP), as a portal setting.
-- [ ] **Clock:** after a good fetch, set the ESP32 clock from `current.time` and
-      `utc_offset_seconds` (`settimeofday`). It keeps counting in deep sleep (drifts a little,
-      fine for this). Also needed by the 3-minute rule (push button) and the moon.
-- [ ] **Skip the fetch while the data is fresh:** keep the time of the last good fetch in RTC.
-      If a wake comes less than 15 min after it (button press, or refresh period < 15 min),
-      don't start WiFi. Redraw from `lastW` with fresh indoor values and the next bottom view.
+      connect the normal way (done in 0.13, on/off with `WIFI_FAST_CONNECT`).
+- [ ] Optional: static IP (skips DHCP), as a portal setting.
+- [ ] **Clock from NTP, once a day (0.14):** today `time(nullptr)` only counts seconds since
+      power-up. The moon view, moonrise/moonset, the 3-minute rule and a possible night
+      pause need the real date and time. Nothing on screen changes in this step.
+      - **Why NTP:** the standard ESP32 way, built in (`configTime()`), UTC to ~10-50 ms.
+        `current.time` in the reply is the start of the 15-min data slot (up to 15 min
+        behind). The HTTP `Date` header would also work (±1 s, no extra traffic), but NTP
+        keeps the clock independent of Open-Meteo.
+      - **Once a day:** sync only on a wake that is online anyway (WiFi already on for the
+        weather), right after the connect and before `fetchWeather()`, when the last good
+        sync is ≥ `NTP_SYNC_HOURS` (24) old or the clock was never set (power-up/reset).
+        The other ~95 wakes a day cost nothing extra.
+      - **Local time:** NTP gives UTC. Store `utc_offset_seconds` from the weather reply
+        (follows summer time thanks to `timezone=auto`) in RTC on every good fetch.
+        Local time = UTC + offset, with no time-zone tables.
+      - **Settings** (`.ino` settings block): `NTP_CLOCK_SYNC` (on/off), `NTP_SERVER`
+        (`"pool.ntp.org"`), `NTP_SYNC_HOURS` (24), `NTP_TIMEOUT_MS` (3000).
+      - **RTC state:** `bool clockSet`, `time_t lastNtpSync`, `int32_t utcOffsetSec`.
+      - **Code:** `clockSyncDue()` decides; `syncClock()` calls `configTime(0, 0, NTP_SERVER)`
+        and waits for the `sntp_set_time_sync_notification_cb()` callback (`esp_sntp.h`,
+        in core 2.x and 3.x) up to `NTP_TIMEOUT_MS`. Log "Clock corrected by N s" on each
+        re-sync, and the local time once per wake.
+      - **If NTP fails:** keep the old clock, retry on the next online wake. The weather
+        fetch goes on as normal, so a failed NTP never fails the wake.
+      - **Watch out:** setting the clock makes `time(nullptr)` jump. Sync before the fetch,
+        so `lastFetchTime` (set after `connectAndFetch()`) is already on the new time base.
+        The sleep clock (RC oscillator) can drift by up to a few percent, so check the
+        "corrected by" log after a day and lower `NTP_SYNC_HOURS` if it is too much.
+      - **Test:** first wake after reset logs the sync and the right local time; set
+        `NTP_SYNC_HOURS = 1` to see the correction after an hour; a wrong server name
+        logs "no answer" and the weather still updates; `NTP_CLOCK_SYNC = false` behaves
+        like 0.13.
+- [x] **Skip the fetch while the data is fresh:** `lastFetchTime` in RTC. A wake less than
+      `MIN_FETCH_INTERVAL_MINUTES` (14) after it doesn't start WiFi and redraws from `lastW` with fresh
+      indoor values and the next bottom view (done in 0.12). It uses `time()`, which counts
+      through deep sleep without the clock being set.
 - [ ] **Slow data less often:** request `&daily=` only when the date changed or the last
       daily data is over ~3 h old; keep the last values in `lastW` in between. Small saving,
       do it last or skip it.

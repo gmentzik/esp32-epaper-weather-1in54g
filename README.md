@@ -9,7 +9,7 @@ Other useful source was: https://esp32io.com/tutorials/
 Screen design, code architecture and features is mainly decided by human (me).
 Claude code is used as coding assistant.
 
-Current version: **0.11** (see [Version history](#version-history)).
+Current version: **0.13** (see [Version history](#version-history)).
 
 ## What it shows
 
@@ -124,7 +124,19 @@ The ESP32 wakes when the refresh period is over, or right away when the
 
 1. Reads the indoor sensors (DHT22, BMP280).
 2. Connects to WiFi and fetches current weather from [Open-Meteo](https://open-meteo.com/) (no API key needed).
+   The request asks only for the 12 hours the graph shows, which keeps the reply small.
+   After the first good connect it remembers the router (channel and BSSID) and rejoins it
+   directly on later wakes, without scanning, which takes well under 1 s. If that fails
+   (the router changed channel or was replaced) it connects the normal way.
+   `WIFI_FAST_CONNECT = false` in the `.ino` turns this off.
 3. Redraws the display, puts the panel to sleep, then deep-sleeps until the next update.
+
+**Fresh data is reused:** Open-Meteo's current values only change every 15 minutes. If the
+last good fetch is less than `MIN_FETCH_INTERVAL_MINUTES` old (default 14, set in the `.ino`),
+for example after a button press right after a refresh, step 2 is skipped and WiFi stays off.
+The screen is redrawn from the saved weather with fresh indoor values and the next bottom
+view, and the header keeps the time of that fetch. Set it to 0 to fetch on every wake.
+A power-up or reset always fetches.
 
 When the update fails (no WiFi or the API is unreachable):
 
@@ -293,7 +305,9 @@ the ESP32 deep-sleeps. Module boards already have the I2C pull-up resistors.
 
 A press while the ESP32 deep-sleeps wakes it at once. It reads the sensors, fetches the
 weather and refreshes the screen, which also moves the bottom area on to the next view.
-After that it sleeps a full refresh period again.
+After that it sleeps a full refresh period again. If the last fetch is less than
+`MIN_FETCH_INTERVAL_MINUTES` old, it skips the fetch and redraws the saved weather (see
+[How it works](#how-it-works)).
 
 - **Only while asleep:** the button is armed as the very last step before deep sleep.
   Presses while the ESP32 is awake (setup portal, fetch, the 15-20 s refresh) do nothing.
@@ -461,6 +475,19 @@ smaller screen still needs layout changes. Also regenerate `bottom_image.cpp`, a
 the panel's raw colour codes.
 
 ## Version history
+
+### 0.13
+- Faster WiFi connect: the router's channel and BSSID are kept in RTC memory after a good
+  connect, so later wakes join it directly instead of scanning all channels (usually well
+  under 1 s instead of 1-3 s). If the fast try fails within 5 s, a normal connect follows.
+  On/off with `WIFI_FAST_CONNECT` in the `.ino`.
+
+### 0.12
+- Fetch less: the request asks only for the 12 hours the graph shows (`forecast_hours=12`)
+  instead of 3 days of hourly data, so the reply is much smaller.
+- A wake less than `MIN_FETCH_INTERVAL_MINUTES` (default 14) after the last good fetch skips WiFi
+  and redraws the saved weather with fresh indoor values and the next bottom view.
+  Open-Meteo's current values only change every 15 minutes anyway. 0 = always fetch.
 
 ### 0.11
 - Push button on GPIO33 to GND. A press during deep sleep wakes the ESP32 for a refresh
