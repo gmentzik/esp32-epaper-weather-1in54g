@@ -67,3 +67,16 @@ WiFi passwords). Ignore them and never commit them.
   `Update version to X.Y; <summary>`.
 - Mark finished items in `TODO.md` (or remove the section) when a feature lands.
 - Work happens on feature branches merged into `main` via pull requests.
+
+## Git: the remote is off limits
+
+- **Never do anything that changes the git remote (GitHub).** The owner does all of this
+  themselves. This includes `git push` (any branch, tag or `--force`), deleting remote
+  branches, and any `gh` command or GitHub API call that creates or changes something:
+  PRs, merges, reviews, comments, issues, releases, labels.
+- This holds even when asked directly (e.g. "push", "open a PR"). Instead, reply with the
+  exact commands for the owner to run.
+- Reading is fine: `git fetch`, `git status`, `git log`, and read-only `gh` such as
+  `gh pr view` or `gh pr list`.
+- Local commits: ask first. Uncommitted work may be unfinished or still under review.
+  Propose the files and message, and wait for a clear yes. A yes covers only that one commit.
