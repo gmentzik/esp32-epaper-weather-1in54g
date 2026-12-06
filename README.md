@@ -9,11 +9,12 @@ Other useful source was: https://esp32io.com/tutorials/
 Screen design, code architecture and features is mainly decided by human (me).
 Claude code is used as coding assistant.
 
-Current version: **0.13** (see [Version history](#version-history)).
+Current version: **0.14** (see [Version history](#version-history)).
 
 ## What it shows
 
 - **Header:** city name on the left, date and time of the last successful update on the right
+  (the real local time of the fetch once the clock is set from NTP, see [Clock](#clock))
 - **Weather icon** on the left, with the condition text (e.g. "Partly cloudy") to its right
 - **Outdoor temperature and humidity**, without titles (the units say what they are)
 - **FEELS:** "feels like" temperature, in whole degrees
@@ -129,6 +130,8 @@ The ESP32 wakes when the refresh period is over, or right away when the
    directly on later wakes, without scanning, which takes well under 1 s. If that fails
    (the router changed channel or was replaced) it connects the normal way.
    `WIFI_FAST_CONNECT = false` in the `.ino` turns this off.
+   Once per day (UTC date), the first wake that goes online also sets the clock from NTP
+   before the fetch (see [Clock](#clock) below).
 3. Redraws the display, puts the panel to sleep, then deep-sleeps until the next update.
 
 **Fresh data is reused:** Open-Meteo's current values only change every 15 minutes. If the
@@ -137,6 +140,18 @@ for example after a button press right after a refresh, step 2 is skipped and Wi
 The screen is redrawn from the saved weather with fresh indoor values and the next bottom
 view, and the header keeps the time of that fetch. Set it to 0 to fetch on every wake.
 A power-up or reset always fetches.
+
+<a id="clock"></a>**Clock:** the ESP32 has no clock that knows the date by itself, so once per
+calendar day (UTC date) an online wake asks an NTP time server. It tries `pool.ntp.org`, then
+`time.google.com`, then `time.cloudflare.com` (`NTP_SERVERS` in the `.ino`), waiting up to 3 s
+for each, and stops at the first answer. The clock keeps running through deep sleep.
+- **Header time:** once NTP has worked, the header shows the real local time of the last good
+  fetch (local time via Open-Meteo's `utc_offset_seconds`, so it follows summer time). Until NTP
+  has worked once since power-up / reset, it shows Open-Meteo's own time of the data instead
+  (the start of its 15-minute slot, up to 15 min earlier), as before 0.14.
+- **If NTP fails:** the weather update goes on as normal and the old clock is kept. The servers
+  are tried again after `NTP_RETRY_MINUTES` (60), so a network that blocks NTP doesn't cost
+  WiFi time on every wake. `NTP_CLOCK_SYNC = false` in the `.ino` turns the clock off.
 
 When the update fails (no WiFi or the API is unreachable):
 
@@ -475,6 +490,15 @@ smaller screen still needs layout changes. Also regenerate `bottom_image.cpp`, a
 the panel's raw colour codes.
 
 ## Version history
+
+### 0.14
+- Clock from NTP once per calendar day (UTC date), on a wake that is online anyway, before the
+  weather fetch. Three servers are tried in order (`NTP_SERVERS`, 3 s each); if all fail, the
+  next try waits `NTP_RETRY_MINUTES` (60). A failure never fails the wake. On/off with
+  `NTP_CLOCK_SYNC` in the `.ino`. See [Clock](#clock).
+- The header shows the real local time of the last good fetch once the clock is set, instead of
+  Open-Meteo's data time (up to 15 min earlier). Until NTP has worked once since power-up /
+  reset, it shows the data time as before.
 
 ### 0.13
 - Faster WiFi connect: the router's channel and BSSID are kept in RTC memory after a good

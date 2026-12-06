@@ -1,11 +1,12 @@
 // Weather on a 1.54" 4-color e-Paper (G) with ESP32
-// Version 0.13 (see "Version history" in README.md)
+// Version 0.14 (see "Version history" in README.md)
 //
 // Wakes up, connects to WiFi, fetches current weather from Open-Meteo
 // (no API key needed), redraws the screen, puts the panel to sleep, then
 // deep-sleeps the ESP32 until the next refresh. A press of the push button
 // during deep sleep does the same right away. A wake within MIN_FETCH_INTERVAL_MINUTES
-// of the last fetch redraws without going online.
+// of the last fetch redraws without going online. Once a day an online wake also sets
+// the clock from NTP, so the header can show the real time of the last fetch.
 // The bottom half of the screen changes on every refresh between views:
 // a 3-day forecast, a 12-hour temperature/humidity graph, height / pressure / sunrise-sunset
 // and an optional picture (see "bottom area").
@@ -68,6 +69,8 @@
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <esp_sleep.h>
+#include <esp_sntp.h>
+#include <time.h>
 #include <driver/rtc_io.h>
 #include "DEV_Config.h"
 #include "panel.h"
@@ -113,6 +116,19 @@ const uint32_t MIN_FETCH_INTERVAL_MINUTES = 14;
 const bool WIFI_FAST_CONNECT = true;
 const uint32_t WIFI_FAST_CONNECT_MS = 5000;   // fast try time limit (milliseconds)
 const uint32_t WIFI_CONNECT_MS = 20000;       // normal connect limit; after this the wake counts as failed
+
+// Clock from NTP: true = on, false = no clock (as before 0.14).
+// On: once per calendar day (UTC date), the first wake that goes online anyway asks the
+// servers below, in order, until one answers. Then time() gives the real time and the
+// header shows when the weather was really fetched. Until NTP has worked once since
+// power-up / reset, the header shows Open-Meteo's time of the data instead (as before).
+// A failure never fails the wake: the weather fetch goes on, the old clock is kept.
+const bool NTP_CLOCK_SYNC = true;
+const char *const NTP_SERVERS[] = {"pool.ntp.org", "time.google.com", "time.cloudflare.com"};
+const uint32_t NTP_TIMEOUT_MS = 3000;     // wait per server before trying the next one
+// After all servers failed, skip NTP for this long. On a network that blocks NTP this
+// saves up to 3 x NTP_TIMEOUT_MS of WiFi time on every online wake.
+const uint32_t NTP_RETRY_MINUTES = 60;
 
 // WiFi setup portal: open this long after power-up / reset, never after deep sleep
 // (timer or button wake).
@@ -160,6 +176,7 @@ struct Weather {
   float elevation;             // metres above sea level of the location, NAN if missing
   float pressureMsl;           // sea-level pressure from Open-Meteo, hPa, NAN if missing
   char sunrise[6], sunset[6];  // today, local time "06:58"; "--:--" if missing or polar day/night
+  int32_t utcOffsetSec;        // local time = UTC + this (follows summer time); 0 if missing
 };
 
 // Views for the bottom area (see "bottom area" below). Defined up here, before any
@@ -172,6 +189,10 @@ RTC_DATA_ATTR static bool haveLast = false;
 // System time of the last good fetch. time() keeps counting through deep sleep even
 // though the clock is never set, so "now - lastFetchTime" is the real age of lastW.
 RTC_DATA_ATTR static time_t lastFetchTime = 0;
+// Clock from NTP (see NTP_CLOCK_SYNC). All cleared at power-up / reset.
+RTC_DATA_ATTR static bool clockSet = false;     // NTP has worked at least once since power-up
+RTC_DATA_ATTR static int32_t lastNtpDay = 0;    // UTC day number (time / 86400) of the last good sync
+RTC_DATA_ATTR static time_t lastNtpTry = 0;     // time of the last failed try, 0 = none
 // Router of the last good WiFi connect, for the fast connect. wifiChannel 0 = not known.
 RTC_DATA_ATTR static uint8_t wifiChannel = 0;
 RTC_DATA_ATTR static uint8_t wifiBssid[6];
@@ -308,6 +329,9 @@ static bool fetchWeather(Weather &w, float lat, float lon) {
   // Sea-level pressure at the location right now, from the weather model. Together with
   // the BMP280's station pressure it gives the sensor's height (view 3).
   w.pressureMsl = cur["pressure_msl"] | NAN;
+  // The place's offset from UTC (top level of the reply, thanks to timezone=auto). NTP gives
+  // UTC; this turns it into local time for the header without any time-zone tables.
+  w.utcOffsetSec = doc["utc_offset_seconds"] | 0;
 
   strcpy(w.hhmm, "--:--");
   const char *ts = cur["time"] | "";  // e.g. "2026-10-07T21:45" (local time)
@@ -766,7 +790,17 @@ static void drawWeather(const Weather &w, const LocalReading &loc, bool locOk, b
   char buf[16];
   startImage();
 
-  snprintf(buf, sizeof(buf), "%s %s", w.ddmm, w.hhmm);
+  // Header time: once NTP has set the clock, the real local time of the last good fetch.
+  // Until then Open-Meteo's own time of the data (start of its 15-min slot), as before 0.14.
+  if (clockSet && lastFetchTime > 0) {
+    time_t local = lastFetchTime + w.utcOffsetSec;
+    struct tm t;
+    gmtime_r(&local, &t);   // gmtime, as the offset is already added
+    snprintf(buf, sizeof(buf), "%02d/%02d %02d:%02d", t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min);
+  } else {
+    snprintf(buf, sizeof(buf), "%s %s", w.ddmm, w.hhmm);
+  }
+  LOG("Header time %s (%s)\n", buf, clockSet ? "fetch time, from the clock" : "data time, from Open-Meteo");
   drawHeader(buf, stale);
 
   drawWeatherIcon(w.code, ICON_X, ICON_Y);
@@ -894,6 +928,68 @@ static bool connectWifi(const String &ssid, const String &pass) {
   return connected;
 }
 
+// ---------- clock from NTP ----------
+// Until NTP sets it, time() only counts seconds since power-up. NTP gives UTC.
+
+// Day number of a time: changes at 00:00 UTC. Used for "once per calendar day".
+static int32_t utcDay(time_t t) {
+  return (int32_t)(t / 86400);
+}
+
+// Should this online wake ask NTP for the time?
+static bool ntpSyncDue() {
+  if (!NTP_CLOCK_SYNC) return false;
+  time_t now = time(nullptr);
+  // All servers failed a short while ago: wait, so a network that blocks NTP
+  // doesn't cost seconds of WiFi on every wake.
+  if (lastNtpTry != 0 && now - lastNtpTry < (time_t)NTP_RETRY_MINUTES * 60) return false;
+  if (!clockSet) return true;            // never set since power-up / reset
+  return utcDay(now) != lastNtpDay;      // first online wake of a new day
+}
+
+// Asks one server and waits up to NTP_TIMEOUT_MS. True = its answer has set the clock.
+// sntp_get_sync_status() reports COMPLETED only after a new answer. (Arduino's getLocalTime()
+// would return true at once if the clock already shows a 2016+ date, even with no answer.)
+static bool ntpTryServer(const char *server) {
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+  configTime(0, 0, server);   // 0, 0 = keep the clock in UTC; local time comes from the weather reply
+  uint32_t t0 = millis();
+  while (millis() - t0 < NTP_TIMEOUT_MS) {
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) return true;
+    delay(50);
+  }
+  return false;
+}
+
+// Call while WiFi is on. If due, sets the clock from the first server that answers.
+// A failure only keeps the old clock; the wake goes on as normal.
+static void syncClockIfDue() {
+  if (!ntpSyncDue()) {
+    if (NTP_CLOCK_SYNC) LOG("Clock: NTP not due (synced today, or waiting to retry)\n");
+    return;
+  }
+  uint32_t m0 = millis();
+  time_t before = time(nullptr);
+  for (const char *server : NTP_SERVERS) {
+    if (ntpTryServer(server)) {
+      // How far the clock moved, without the time spent waiting for answers.
+      time_t jump = time(nullptr) - before - (time_t)((millis() - m0) / 1000);
+      // lastFetchTime was taken on the old clock: move it by the same amount, so the
+      // "fresh" check and the header time stay right.
+      if (haveLast) lastFetchTime += jump;
+      clockSet = true;
+      lastNtpDay = utcDay(time(nullptr));
+      lastNtpTry = 0;
+      LOG("Clock: NTP ok via %s after %u ms, corrected by %ld s\n",
+          server, (unsigned)(millis() - m0), (long)jump);
+      return;
+    }
+    LOG("Clock: no answer from %s\n", server);
+  }
+  lastNtpTry = time(nullptr);
+  LOG("Clock: NTP failed on all servers, retry in %u min\n", (unsigned)NTP_RETRY_MINUTES);
+}
+
 // Step 1 of a normal wake: WiFi on, one Open-Meteo request, WiFi off. True = w is filled.
 static bool connectAndFetch(Weather &w) {
   bool ok = false;
@@ -904,6 +1000,8 @@ static bool connectAndFetch(Weather &w) {
   if (connectWifi(ssid, pass)) {
     LOG("WiFi connected in %u ms, IP %s, RSSI %d dBm\n",
         (unsigned)(millis() - t0), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    // Before the fetch, so lastFetchTime (set in setup() after this) is already on the new clock.
+    syncClockIfDue();
     ok = fetchWeather(w, cfg.lat, cfg.lon);
     LOG("Fetch %s\n", ok ? "OK" : "FAILED");
     if (ok) {
